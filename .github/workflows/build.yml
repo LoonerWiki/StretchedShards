@@ -1,0 +1,100 @@
+# Standalone plugin repository. Regenerate with Packaging/plugin-workflows/sync.py.
+name: Build StretchedShards
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plugin: StretchedShards
+            source: StretchedShards.cs
+    env:
+      PLUGIN: ${{ matrix.plugin }}
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: StretchedShards
+          persist-credentials: false
+
+      - name: Install Mono and archive tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mono-devel unzip zip
+
+      - name: Download and verify public build dependencies
+        run: |
+          curl -fsSL --retry 3 -o bep.zip https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_linux_x64_5.4.23.6.zip
+          curl -fsSL --retry 3 -o unity.zip https://nuget.bepinex.dev/v3/package/unityengine.modules/6000.5.4/unityengine.modules.6000.5.4.nupkg
+          sha256sum -c <<'SUMS'
+          f8ac87a97fb1ef85451c04ace1fddb7dd7eb0b079c179b989d6bc462c98bd365  bep.zip
+          5c091a4125bc0cec0f04ce7ba79c90c184cf03a263ac2bd599c5d27718302539  unity.zip
+          SUMS
+
+      - name: Prepare compile-only references for build.sh
+        run: |
+          managed=BalloonPumpSimulator_Data/Managed
+          mkdir -p "$managed"
+          unzip -q bep.zip BepInEx/core/BepInEx.dll BepInEx/core/0Harmony.dll
+          unzip -qj unity.zip 'lib/netstandard2.0/*.dll' -d "$managed"
+          # Mono's runtime profile includes ReadOnlySpan used by Unity's image APIs.
+          ln -s /usr/lib/mono/4.5/{mscorlib,System,System.Core,Facades/netstandard}.dll "$managed/"
+          # The installed game supplies these APIs at runtime. Never ship the references.
+          refs=(-target:library -r:"$managed/netstandard.dll" -r:"$managed/UnityEngine.CoreModule.dll")
+          api=StretchedShards/.github/refs
+          mcs "${refs[@]}" -r:"$managed/UnityEngine.PhysicsModule.dll" -out:"$managed/Assembly-CSharp.dll" "$api/Assembly-CSharp.cs"
+
+      - name: Build and package ${{ matrix.plugin }}
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          version=$(sed -nE 's/^[[:space:]]*\[BepInPlugin\(.*, "([0-9]+\.[0-9]+\.[0-9]+)"\)\][[:space:]]*$/\1/p' "StretchedShards/$SOURCE")
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Check BepInPlugin version in $SOURCE" >&2; exit 1; }
+          bash StretchedShards/build.sh
+          label="build-$GITHUB_RUN_NUMBER"
+          if [[ $GITHUB_RUN_ATTEMPT != 1 ]]; then label+="-attempt-$GITHUB_RUN_ATTEMPT"; fi
+          archive="$PLUGIN-$version-$label-Plugin.zip"
+          dll="BepInEx/plugins/$PLUGIN.dll"
+          test -s "$dll"
+          mkdir -p dist
+          printf '%s %s (%s)\nCommit: %s\n\nCopy %s to the same path under your game folder with BepInEx 5 installed.\n' \
+            "$PLUGIN" "$version" "$label" "$GITHUB_SHA" "$dll" > "$PLUGIN.txt"
+          zip -q "dist/$archive" "$dll" "$PLUGIN.txt"
+          cd dist
+          unzip -t "$archive"
+          sha512sum "$archive" > "$archive.sha512"
+          sha512sum --check --strict "$archive.sha512"
+          {
+            echo "### $PLUGIN $version — $label"
+            echo "Commit: [\`$GITHUB_SHA\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)"
+            echo
+            echo "Download both files from **Artifacts**. To publish this build, [draft a release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/new) for the commit above and attach both files."
+            printf '\n### SHA-512 checksum\n\n```text\n%s\n```\n' "$(cat "$archive.sha512")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the installable ZIP to the Actions run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/${{ matrix.plugin }}-*-Plugin.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the SHA-512 checksum separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/${{ matrix.plugin }}-*-Plugin.zip.sha512
+          archive: false
+          if-no-files-found: error
